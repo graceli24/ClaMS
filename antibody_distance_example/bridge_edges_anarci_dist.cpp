@@ -44,6 +44,7 @@ struct hash<pair<T1, T2>> {
 }  // namespace std
 
 namespace cls = clams;
+using edge_t  = std::tuple<cls::id_t, cls::id_t, cls::distance_t>;
 // using point_t        = saltatlas::pm_feature_vector<amino_acid_t>;
 // using dist_pm_knng_t = cls::dist_pm_knng<cls::id_t, point_t,
 // cls::distance_t>;
@@ -78,7 +79,7 @@ MPI_Datatype mpi_distance_type() {
 
 struct option_t {
   std::filesystem::path pm_knng_datastore_path;
-  std::string           bridge_edge_dump_file;
+  std::string           bridge_edge_output_file;
   std::filesystem::path component_size_dump_file;
   float                 lcc_sample_fraction          = 1.0;
   bool                  skip_small_component_bridges = false;
@@ -87,7 +88,7 @@ struct option_t {
 void show_usage(const char *prog_name) {
   std::cout << "Usage: " << prog_name
             << "  -d <pm_knng_datastore_path> [-b "
-               "<bridge_edge_dump_file>] [-c <component_size_dump_file>] "
+               "<bridge_edge_output_file>] [-c <component_size_dump_file>] "
                "[sampling options]"
             << std::endl;
   std::cout << "  -d <path>: Path to the distributed PM kNNG datastore."
@@ -124,7 +125,7 @@ bool parse_option(int argc, char *argv[], option_t &opt) {
         break;
 
       case 'b':
-        opt.bridge_edge_dump_file = optarg;
+        opt.bridge_edge_output_file = optarg;
         break;
 
       case 'c':
@@ -417,8 +418,7 @@ int main(int argc, char **argv) {
 
     // YGM map of (component id i, component id j) -> best bridge edge (point
     // id, point id, distance)
-    ygm::container::map<std::pair<cls::id_t, cls::id_t>,
-                        std::tuple<cls::id_t, cls::id_t, cls::distance_t>>
+    ygm::container::map<std::pair<cls::id_t, cls::id_t>, edge_t>
         bridge_edge_map(comm);
     {
       ygm::utility::timer step_timer;
@@ -544,15 +544,12 @@ int main(int argc, char **argv) {
           // component pairs as (smaller id, larger id)
           std::pair<cls::id_t, cls::id_t> component_pair{
               std::min(i, lcc_component_id), std::max(i, lcc_component_id)};
-          std::tuple<cls::id_t, cls::id_t, cls::distance_t>
-              local_best_bridge_edge{point_id_i, best_point_id_lcc, min_dist};
+          edge_t local_best_bridge_edge{point_id_i, best_point_id_lcc,
+                                        min_dist};
           bridge_edge_map.async_visit(
               component_pair,
               [](const std::pair<cls::id_t, cls::id_t> &pair_name,
-                 std::tuple<cls::id_t, cls::id_t, cls::distance_t>
-                     &best_bridge_edge,
-                 const std::tuple<cls::id_t, cls::id_t, cls::distance_t>
-                     &new_bridge_edge) {
+                 edge_t &best_bridge_edge, const edge_t &new_bridge_edge) {
                 // Assume that there are no 0-distance bridge edges. If this is
                 // the first time we visit the bridge edge map, the best
                 // distance will  0 and we can store our new edge as the best so
@@ -619,8 +616,7 @@ int main(int argc, char **argv) {
                   (rep_dist <= dist_to_lcc_vector.at(j))) {
                 std::pair<cls::id_t, cls::id_t> component_pair{std::min(i, j),
                                                                std::max(i, j)};
-                std::tuple<cls::id_t, cls::id_t, cls::distance_t> bridge_edge{
-                    point_id_i, point_id_j, rep_dist};
+                edge_t bridge_edge{point_id_i, point_id_j, rep_dist};
                 bridge_edge_map.async_insert(component_pair, bridge_edge);
               }
             }
@@ -634,17 +630,55 @@ int main(int argc, char **argv) {
       }
     }
 
-    // Add the bridge edges found to the knng
-    for (auto &[component_pair, bridge_edge] : bridge_edge_map) {
-      comm.async(
-          dist_pm_knng_t::get_owner(std::get<0>(bridge_edge), comm.size()),
-          [](cls::id_t a, cls::id_t b, cls::distance_t dist) {
-            knng[a].emplace_back(b, dist);
-          },
-          std::get<0>(bridge_edge), std::get<1>(bridge_edge),
-          std::get<2>(bridge_edge));
+    if (!opt.bridge_edge_output_file.empty()) {
+      // Extract bridge edges on this rank
+      std::vector<edge_t> local_bridge_edges;
+      local_bridge_edges.reserve(bridge_edge_map.local_size());
+      for (const auto &[component_pair, bridge_edge] : bridge_edge_map) {
+        local_bridge_edges.push_back(bridge_edge);
+      }
+      comm.barrier();
+
+      std::ofstream ofs;
+      if (comm.rank() == 0) {
+        ofs.open(opt.bridge_edge_output_file);
+        if (!ofs.is_open()) {
+          std::cerr << "Failed to open bridge edge output file: "
+                    << opt.bridge_edge_output_file << std::endl;
+          MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+        }
+      }
+      for (auto &edge : local_bridge_edges) {
+        comm.async(
+            0,
+            [&](const cls::id_t a, const cls::id_t b, const cls::distance_t d) {
+              ofs << a << " " << b << " " << d << "\n";
+            },
+            std::get<0>(edge), std::get<1>(edge), std::get<2>(edge));
+      }
+      comm.barrier();
+      ofs.close();
+      if (comm.rank() == 0 && !ofs) {
+        std::cerr << "Failed to write to bridge edge output file: "
+                  << opt.bridge_edge_output_file << std::endl;
+        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+      }
     }
-    comm.barrier();
+    comm.cout0() << "Wrote bridge edges to " << opt.bridge_edge_output_file
+                 << std::endl;
+    comm.cf_barrier();
+
+    // // Add the bridge edges found to the knng
+    // for (auto &[component_pair, bridge_edge] : bridge_edge_map) {
+    //   comm.async(
+    //       dist_pm_knng_t::get_owner(std::get<0>(bridge_edge), comm.size()),
+    //       [](cls::id_t a, cls::id_t b, cls::distance_t dist) {
+    //         knng[a].emplace_back(b, dist);
+    //       },
+    //       std::get<0>(bridge_edge), std::get<1>(bridge_edge),
+    //       std::get<2>(bridge_edge));
+    // }
+    // comm.barrier();
 
     comm.cout0() << "Number of bridge edges: " << bridge_edge_map.size()
                  << std::endl;

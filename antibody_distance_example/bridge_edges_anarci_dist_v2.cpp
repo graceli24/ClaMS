@@ -57,7 +57,7 @@ using pstore_t =
 
 struct option_t {
   std::filesystem::path pm_knng_datastore_path;
-  std::string           bridge_edge_output_path;
+  std::string           bridge_edge_output_file;
   std::filesystem::path component_size_dump_file;
   float                 lcc_sample_fraction          = 1.0;
   bool                  skip_small_component_bridges = false;
@@ -66,12 +66,12 @@ struct option_t {
 void show_usage(const char *prog_name) {
   std::cout << "Usage: " << prog_name
             << "  -d <pm_knng_datastore_path> -b "
-               "<bridge_edge_output_path> [-c <component_size_dump_file>] "
+               "<bridge_edge_output_file> [-c <component_size_dump_file>] "
                "[sampling options]"
             << std::endl;
   std::cout << "  -d <path>: Path to the distributed PM kNNG datastore."
             << std::endl;
-  std::cout << "  -b <path>: Path write the bridge edges as a PM datastore."
+  std::cout << "  -b <path>: Path to text file to write the bridge edges."
             << std::endl;
   std::cout << "  -s <float>: (Optional) Sample the largest connected "
                "component to only consider s fraction of points. Requires "
@@ -103,7 +103,7 @@ bool parse_option(int argc, char *argv[], option_t &opt) {
         break;
 
       case 'b':
-        opt.bridge_edge_output_path = optarg;
+        opt.bridge_edge_output_file = optarg;
         break;
 
       case 'c':
@@ -128,9 +128,10 @@ bool parse_option(int argc, char *argv[], option_t &opt) {
               << std::endl;
     return false;
   }
-  if (opt.bridge_edge_output_path.empty()) {
-    std::cerr << "Bridge edge output path is required (-b)" << std::endl;
-    return false;
+  if (opt.bridge_edge_output_file.empty()) {
+    std::cerr << "Warning! Bridge edge output path (-b) not provided"
+              << std::endl;
+    // return false;
   }
   if ((opt.lcc_sample_fraction < 0) | (opt.lcc_sample_fraction > 1)) {
     std::cerr << "Provided LCC sample fraction " << opt.lcc_sample_fraction
@@ -697,7 +698,7 @@ int main(int argc, char **argv) {
   }
 
   // Write outputs
-  {
+  if (!opt.bridge_edge_output_file.empty()) {
     step_timer.reset();
     const size_t num_edges = bridge_edge_map.size();
 
@@ -709,16 +710,27 @@ int main(int argc, char **argv) {
     }
     comm.barrier();
 
+    std::ofstream ofs;
     if (comm.rank0()) {
-      metall::manager manager(metall::create_only, opt.bridge_edge_output_path);
-      auto *bridge_edges = manager.construct<cls::weighted_edge_list_t>(
-          metall::unique_instance)(manager.get_allocator());
-      bridge_edges->reserve(num_edges);
+      ofs.open(opt.bridge_edge_output_file);
+      if (!ofs.is_open()) {
+        std::cerr << "Failed to open bridge edge output file: "
+                  << opt.bridge_edge_output_file << std::endl;
+        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+      }
+
+      // metall::manager manager(metall::create_only,
+      // opt.bridge_edge_output_file); auto *bridge_edges =
+      // manager.construct<cls::weighted_edge_list_t>(
+      //     metall::unique_instance)(manager.get_allocator());
+      // bridge_edges->reserve(num_edges);
 
       // Write own edges
       for (const auto &e : local_edges) {
-        bridge_edges->emplace_back(std::get<0>(e), std::get<1>(e),
-                                   std::get<2>(e));
+        // bridge_edges->emplace_back(std::get<0>(e), std::get<1>(e),
+        //                            std::get<2>(e));
+        ofs << std::get<0>(e) << "\t" << std::get<1>(e) << "\t"
+            << std::get<2>(e) << "\n";
       }
 
       // Write edges for all other ranks
@@ -726,8 +738,10 @@ int main(int argc, char **argv) {
         std::vector<edge_t> remote_edges =
             comm.mpi_recv<std::vector<edge_t>>(i, 0, comm.get_mpi_comm());
         for (auto &e : remote_edges) {
-          bridge_edges->emplace_back(std::get<0>(e), std::get<1>(e),
-                                     std::get<2>(e));
+          // bridge_edges->emplace_back(std::get<0>(e), std::get<1>(e),
+          //                            std::get<2>(e));
+          ofs << std::get<0>(e) << "\t" << std::get<1>(e) << "\t"
+              << std::get<2>(e) << "\n";
         }
       }
 
@@ -735,8 +749,10 @@ int main(int argc, char **argv) {
       comm.mpi_send(local_edges, 0, 0, comm.get_mpi_comm());
     }
     comm.barrier();
-    comm.cout0() << "Created Metall datastore for bridge edges: "
-                 << opt.bridge_edge_output_path << std::endl;
+    ofs.close();
+
+    comm.cout0() << "Wrote bridge edges to : " << opt.bridge_edge_output_file
+                 << std::endl;
     comm.cout0() << "Time to write output (s): " << step_timer.elapsed()
                  << std::endl;
   }
