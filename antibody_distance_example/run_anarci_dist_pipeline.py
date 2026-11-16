@@ -4,11 +4,11 @@
 import os
 import sys
 import argparse
+import shlex
 import time
 from datetime import datetime
 from pathlib import Path
 
-# sys.path.append("./../script/benchmark")
 SCRIPT_DIR = Path(__file__).resolve().parent
 SCRIPT_DIR = SCRIPT_DIR.parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -16,10 +16,17 @@ sys.path.insert(0, str(SCRIPT_DIR))
 from script.benchmark.bench_utilities import add_cmd, add_msg, add_srun_cmd, set_up_batch_header, add_parameter_msg
 from script.utilities import create_dir, parse_float_list, parse_range
 
+def positive_int(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError('must be a positive integer')
+    return number
+
 def parse_options():
     # Set up argument parsing
-    parser = argparse.ArgumentParser(description='Generate a batch shell script'
-                                                 'for ClaMS HPC clustering with ANARCI distance.',
+    parser = argparse.ArgumentParser(description='Generate a batch shell script for ClaMS '
+                                                 'HPC clustering of antibody sequences '
+                                                 'with ANARCI distance.',
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 
     cwd = os.getcwd() #Assumes we are running from the build directory
@@ -55,7 +62,8 @@ def parse_options():
                         help='The delta parameter (termination condition) for KNNG construction.')
 
     parser.add_argument('-G', '--input_dnnd_ds_path', default='',
-                        help='Path to an already constructed DNND PM datastore. If specified, skip the DNND step.')
+                        help='Path to an already constructed DNND PM datastore. '
+                             'If specified, skip the DNND step.')
 
     # KNNG backup
     parser.add_argument('-R', '--backup_knng', action='store_true',
@@ -92,22 +100,10 @@ def parse_options():
     # Use the -y flag to use a YGM calculation instead
     parser.add_argument('-y', '--ygm_cluster_eval', action='store_true',
                         help='Use YGM cluster evaluation calculation.')
-
-    # Batch Job configurations for DNND, AMST, Distributed HDBSCAN, and YGM partition comparison
-    parser.add_argument('-N', '--num_nodes', type=int, default=1,
-                        help='Number of nodes to use for running DNND and AMST')
-    parser.add_argument('-T', '--num_tasks_per_node', type=int, default=32,
-                        help='Number of tasks per node to use for running DNND and AMST')
-
-    # Submit the job
-    parser.add_argument('-S', '--submit_job', action='store_true',
-                        help='Submit the batch job to the scheduler')
-    parser.add_argument('-B', '--sbatch_opts', type=str,
-                        default='-- --time=01:00:00 --account=clmshls',
-                        help='Additional options to pass to sbatch (e.g., time limit and '
-                             'bank name) when submitting a batch job. Must start with \'--\'' 
-                             'to avoid a parse error, e.g., -B "-- --time=01:00:00 '
-                             '--account=clmshls"')
+    parser.add_argument('-z', '--dummy_cluster_id', action='store_true',
+                        help='Assign a singleton cluster to each noise point in the clustering result.')
+    parser.add_argument('--cluster_noise_points', action='store_true',
+                        help='Enable clustering of noise points after the main clustering process.')
 
     # For output
     parser.add_argument('-o', '--output_root_dir',
@@ -122,6 +118,32 @@ def parse_options():
                             'This must be a location shared by all jobs and MPI processes.'
                             'If none provided, will use output_root_dir/job_name/temp.')
 
+    # Default MPI size for all stages. The optional KNNG backup uses DNND's size.
+    parser.add_argument('-N', '--num_nodes', type=positive_int, default=1,
+                        help='Default number of nodes for each MPI stage')
+    parser.add_argument('-T', '--num_tasks_per_node', type=positive_int, default=32,
+                        help='Default number of MPI tasks per node for each stage')
+    for stage, label in (('dnnd', 'DNND and KNNG backup'),
+                         ('mfc', 'MFC'),
+                         ('amst', 'AMST'),
+                         ('clustering', 'ClaMS clustering'),
+                         ('ygm-eval', 'YGM clustering evaluation')):
+        parser.add_argument(f'--{stage}-nodes', type=positive_int,
+                            help=f'Number of nodes for {label}; defaults to -N')
+        parser.add_argument(f'--{stage}-tasks-per-node', type=positive_int,
+                            help=f'MPI tasks per node for {label}; defaults to -T')
+
+    # Submit the job
+    parser.add_argument('-S', '--submit_job', action='store_true',
+                        help='Submit the batch job to the scheduler')
+    parser.add_argument('-B', '--sbatch_opts', type=str,
+                        default='-- --time=01:00:00 --account=clmshls',
+                        help='Additional options to pass to sbatch (e.g., time limit and '
+                             'bank name) when submitting a batch job. Must start with \'--\'' 
+                             'to avoid a parse error, e.g., -B "-- --time=01:00:00 '
+                             '--account=clmshls"')
+
+
     # Executables
     parser.add_argument('-D', '--dnnd_exe', type=str, default=None,
                         help='Path to the DNND executable.')
@@ -135,6 +157,10 @@ def parse_options():
                         help='Path to the HPC clustering executable.')
     parser.add_argument('-E', '--evaluator_exe', type=str, default=None,
                         help='Path to the clustering evaluation executable.')
+    parser.add_argument('--noise_point_clustering_exe', type=str, default=None,
+                        help='Path to the noise point assigner executable.')
+    parser.add_argument('--serialize_pm_cluster_data_exe', type=str, default=None,
+                        help='Path to the PM cluster data serialization executable.')
 
     # Etc
     parser.add_argument('-v', '--verbose', action='store_true',
@@ -158,6 +184,10 @@ def parse_options():
             options.evaluator_exe = f'{options.build_dir}/tpls/clams-cc/build/src/clustering_metrics_no_mi'
         else:
             options.evaluator_exe = f'{options.build_dir}/../script/benchmark/evaluate_clustering_quality.py'
+    if options.noise_point_clustering_exe is None:
+        options.noise_point_clusteirng_exe = f'{options.build_dir}/src/clustering/cluster_noise_points'
+    if options.serialize_pm_cluster_data_exe is None:
+        options.serialize_pm_cluster_data_exe = f'{options.build_dir}/src/clustering/serialize_pm_cluster_data'
 
     return options
 
@@ -168,46 +198,28 @@ def generate_job_name():
 stage_name_stack = []  # Stack to store stage names for logging
 # Show stage start message and stack the name in stage_name_stack
 # This function must be paired with a call to finish_stage() to properly log the end of the stage.
+
 def start_stage(job_script, stage_name):
     job_script.write("echo\n")
     job_script.write(f"echo ================================\n")
-    job_script.write(f"echo \"{stage_name}\": $(date \"+%Y/%m/%d %H:%M:%S\")\n")
+    job_script.write(
+        f"echo \"Start stage {stage_name}\": $(date \"+%Y/%m/%d %H:%M:%S\")\n")
     job_script.write(f"echo ================================\n")
     stage_name_stack.append(stage_name)  # Add the stage name to the queue
 
 # Show stage finish message and pop the name from stage_name_stack
+
+
 def finish_stage(job_script):
     if stage_name_stack:
         stage_name = stage_name_stack.pop()  # Get the last stage name from the stack
-        job_script.write(f"echo \"Finished {stage_name}: $(date \"+%Y/%m/%d %H:%M:%S\")\"\n")
-        job_script.write("echo\n")
-
-def add_clustering_evaluation(job_script, cluster_label_dir, amst_ds_path,
-                              ground_truth_path, evaluator,
-                              ygm_cluster_eval,
-                              num_tasks_per_node, verbose,
-                              singleton_cluster_to_noise_points):
-    if ygm_cluster_eval:
-        job_script.write("echo \"Evaluating Clustering using YGM\"\n")
-        verbose_flag = " -v" if verbose else ""
-        evaluation_command = (f"{evaluator} {verbose_flag} -p "
-                              f"-g {ground_truth_path} "
-                              f"{cluster_label_dir}")
-        add_srun_cmd(num_tasks_per_node, evaluation_command, job_script)
-    else:
         job_script.write(
-            "echo \"Evaluating Clustering using python script\"\n")
-        evaluation_command = (f"python3 {evaluator} "
-                              f"-c {cluster_label_dir} "
-                              f"-g {ground_truth_path}")
-        if singleton_cluster_to_noise_points:
-            evaluation_command += " -s"
-        add_cmd(evaluation_command, job_script)
-
+            f"echo \"Finished stage {stage_name}: $(date \"+%Y/%m/%d %H:%M:%S\")\"\n")
+        job_script.write("echo\n")
 
 # Function to generate the batch script
 def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
-                                    num_nodes, num_tasks_per_node,
+                                    mpi_sizes,
                                     point_path, region_names,
                                     dnnd_exe, nng_k,
                                     nng_r, nng_delta,
@@ -232,17 +244,32 @@ def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
     # Open the output shell script file for writing
     with open(job_script_path, 'w') as job_script:
 
+        # # Set up the batch script header
+        # set_up_batch_header(job_script, job_name, job_dir, num_nodes)
+        # job_script.write(f"echo \"Compute nodes: {num_nodes}\"\n")
+        # job_script.write(f"echo \"Tasks per node: {num_tasks_per_node}\"\n")
+        
         # Set up the batch script header
-        set_up_batch_header(job_script, job_name, job_dir, num_nodes)
-        job_script.write(f"echo \"Compute nodes: {num_nodes}\"\n")
-        job_script.write(f"echo \"Tasks per node: {num_tasks_per_node}\"\n")
+        active_stages = ['mfc', 'amst', 'clustering']
+        if not input_dnnd_ds_path:
+            active_stages.append('dnnd')
+        if ground_truth_path and ygm_cluster_eval:
+            active_stages.append('ygm_eval')
+        allocation_nodes = max(mpi_sizes[stage][0] for stage in active_stages)
+        allocation_tasks_per_node = max(mpi_sizes[stage][1]
+                                        for stage in active_stages)
+        set_up_batch_header(job_script, job_name, job_dir, allocation_nodes,
+                            allocation_tasks_per_node)
+        add_cmd(f'cd {shlex.quote(os.getcwd())}', job_script)
+        job_script.write(f"echo \"Allocated nodes: {allocation_nodes}\"\n")
+        job_script.write(f"echo \"Allocated tasks per node: {allocation_tasks_per_node}\"\n")
 
         add_cmd(f'mkdir -p {work_dir}', job_script, True, False)
 
         # Run the DNND step
-        job_script.write(f"echo \"kNNG k: {nng_k}\"\n")
         if len(input_dnnd_ds_path) == 0:
-            start_stage(job_script, "Building KNNG")
+            start_stage(job_script, "Build-kNNG")
+            add_parameter_msg("kNNG-k", nng_k, job_script)
             dnnd_ds_path = f"{work_dir}/knng_pm_datastore"
             dnnd_batch_size = 2 ** 25
             verbose_flag = '-v' if verbose else ''
@@ -250,34 +277,50 @@ def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
             dnnd_command = f'{dnnd_exe} -T {neodnnd_threads} -R {neodnnd_replicate_rate}'
             dnnd_command = (f"{dnnd_command} {verbose_flag} -k {nng_k} -r {nng_r} -d {nng_delta} "
                             f"-o {dnnd_ds_path} -b {dnnd_batch_size} -p {region_names} {point_path}")
-            add_srun_cmd(num_tasks_per_node, dnnd_command, job_script)
+            add_srun_cmd(*mpi_sizes['dnnd'], dnnd_command, job_script)
             finish_stage(job_script)
             if backup_knng:
                 dnnd_ds_path_backup = f"{dnnd_ds_path}_backup"
                 job_script.write(f"echo \"Backing up KNNG datastore\"\n")
                 backup_knng_command = f"{pm_datastore_copy_exe} -s {dnnd_ds_path} -t {dnnd_ds_path_backup}"
-                add_srun_cmd(num_tasks_per_node, backup_knng_command, job_script)
+                add_srun_cmd(*mpi_sizes['dnnd'], backup_knng_command, job_script)
         else:
             job_script.write(
                 f"Using existing DNND datastore at {input_dnnd_ds_path}\n")
             dnnd_ds_path = input_dnnd_ds_path
 
         # Connect the CCs
-        start_stage(job_script, "Connecting the CCs using MFC")
+        start_stage(job_script, "MFC")
+        bridge_edge_path = f"{work_dir}/mfc_bridge_edges.txt"
         component_size_path = f"{work_dir}/knng_component_sizes.csv"
-        mfc_command = f"{mfc_exe} -d {dnnd_ds_path} -c {component_size_path}"
+        mfc_command = f"{mfc_exe} -d {dnnd_ds_path} -b {bridge_edge_path} -c {component_size_path}"
         if 0 < mfc_lcc_sample_rate and mfc_lcc_sample_rate < 1:
             mfc_command = f"{mfc_command} -s {mfc_lcc_sample_rate}"
-        add_srun_cmd(num_tasks_per_node, mfc_command, job_script)
+        add_srun_cmd(*mpi_sizes['mfc'], mfc_command, job_script)
         finish_stage(job_script)
+
+        # Convert to core distance
+        # TODO: Implement
+        if False and min_samples > 0:
+            start_stage(job_script, "Convert2CoreDistance")
+            knng_coredist_dir = f"{work_dir}/knng_coredist/"
+            add_cmd(f'mkdir -p {knng_coredist_dir}', job_script)
+            conv2coredist_cmd = f"./src/conv_knng_to_core_dist -i {dnnd_ds_path} -o {knng_coredist_dir}/knng.txt -m {min_samples}"
+            add_cmd(conv2coredist_cmd, job_script)
+            finish_stage(job_script)
 
         try_no = 0
         for amst_approx_bound in amst_approx_bound_list:
             # Run the AMST step
-            start_stage(job_script, f"Running AMST, approx bound = {amst_approx_bound}")
+            start_stage(
+                job_script, f"AMST, approx bound = {amst_approx_bound}")
+            add_msg(f"Approx bound = {amst_approx_bound}",
+                    job_script)
+            add_parameter_msg("AMST-ApproxBound",
+                              amst_approx_bound, job_script)
             amst_ds_path = f"{work_dir}/amst_pm_datastore_a{amst_approx_bound}"
-            amst_command = f"{amst_exe} -d {dnnd_ds_path} -p {amst_ds_path} -e {amst_approx_bound}"
-            add_srun_cmd(num_tasks_per_node, amst_command, job_script)
+            amst_command = f"{amst_exe} -d {dnnd_ds_path} -b {bridge_edge_path} -p {amst_ds_path} -e {amst_approx_bound}"
+            add_srun_cmd(*mpi_sizes['amst'], amst_command, job_script)
             finish_stage(job_script)
 
             # Run the HPC Clustering step
@@ -285,44 +328,36 @@ def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
                 # Set the min cluster size environment variable for this run
                 add_cmd(set_cmd, job_script, False, False)
 
-                start_stage(job_script, "Running CLAMS-HDBSCAN")
-                job_script.write(f"echo \"Min cluster size ${{MIN_CLUSTER_SIZE}}\"\n")
-                cluster_label_file = f"{work_dir}/cluster_labels_a{amst_approx_bound}_m${{MIN_CLUSTER_SIZE}}/"
-                cluster_tree_file = f"{work_dir}/cluster_tree_a{amst_approx_bound}_m${{MIN_CLUSTER_SIZE}}/"
+                start_stage(job_script, "ClaMS-HDBSCAN")
+                add_parameter_msg("Min-Cluster-Size", "${MIN_CLUSTER_SIZE}", job_script)
+                cluster_label_dir = f"{work_dir}/cluster_labels_a{amst_approx_bound}_m${{MIN_CLUSTER_SIZE}}/"
+                cluster_tree_dir = f"{work_dir}/cluster_tree_a{amst_approx_bound}_m${{MIN_CLUSTER_SIZE}}/"
                 verbose_flag = '-v' if verbose else ''
                 hpc_clustering_command = (f"{clustering_exe} {verbose_flag} -i {amst_ds_path} -M "
                                         f" -m ${{MIN_CLUSTER_SIZE}} "
-                                        f" -o {cluster_label_file} "
-                                        f" -c {cluster_tree_file}")
-                add_srun_cmd(num_tasks_per_node, hpc_clustering_command, job_script)
+                                        f" -o {cluster_label_dir} "
+                                        f" -c {cluster_tree_dir} ")
+                add_srun_cmd(*mpi_sizes['clustering'], hpc_clustering_command, job_script)
                 finish_stage(job_script)
 
                 # Run the evaluation step
                 if ground_truth_path is not None and ground_truth_path != '':
 
-                    start_stage(job_script, "Evaluating Clustering Results")
-                    add_clustering_evaluation(job_script, cluster_label_file, 
-                                                amst_ds_path,
-                                                ground_truth_path, evaluator_exe,
-                                                ygm_cluster_eval,
-                                                num_tasks_per_node, verbose,
-                                                singleton_cluster_to_noise_points=False)
-                    finish_stage(job_script)
+                    if ygm_cluster_eval:
+                        job_script.write("echo \"Evaluating Clustering using YGM\"\n")
+                        verbose_flag = " -v" if verbose else ""
+                        evaluation_command = (f"{evaluator_exe} {verbose_flag} -p "
+                                                f"-g {ground_truth_path} "
+                                                f"{cluster_label_dir}")
+                        add_srun_cmd(*mpi_sizes['ygm_eval'], evaluation_command, job_script)
+                    else:
+                        job_script.write(
+                            "echo \"Evaluating Clustering using python script\"\n")
+                        evaluation_command = (f"python3 {evaluator_exe} "
+                                                f"-c {cluster_label_dir} "
+                                                f"-g {ground_truth_path}")
+                        add_cmd(evaluation_command, job_script)
 
-                    # job_script.write("echo\n")
-                    # job_script.write("date\n")
-                    # job_script.write(f"echo ================================\n")
-                    # job_script.write(f"echo \"Assign clusters to noise points\"\n")
-                    # job_script.write(f"echo ================================\n")
-                    # # Remove the .txt extension and add .noise_assigned.txt
-                    # cluster_label_file_no_noise = f"{cluster_label_file[:-4]}.noise_assigned.txt"
-                    # cluster_assign_command = (f"{noise_point_assigner_exe} -M "
-                    #                           f"-m {amst_ds_path} "
-                    #                           f"-c {cluster_label_file} "
-                    #                           f"-o {cluster_label_file_no_noise}")
-                    # add_cmd(cluster_assign_command, job_script)
-
-                job_script.write(f"echo \"\" \n")
             try_no += 1
 
     # If the file was not created, return an error
@@ -342,6 +377,13 @@ def main():
     # Remove '--' from opts.sbatch_opts if necessary
     if opts.sbatch_opts.startswith('--'):
         opts.sbatch_opts = opts.sbatch_opts[2:]
+
+    mpi_sizes = {}
+    for stage in ('dnnd', 'mfc', 'amst', 'clustering', 'ygm_eval'):
+        nodes = getattr(opts, f'{stage}_nodes') or opts.num_nodes
+        tasks_per_node = (getattr(opts, f'{stage}_tasks_per_node')
+                          or opts.num_tasks_per_node)
+        mpi_sizes[stage] = (nodes, tasks_per_node)
 
     if opts.job_name == "":
         opts.job_name = generate_job_name()
@@ -365,8 +407,7 @@ def main():
     # Generate a benchmark batch script
     job_script = gen_anarci_dist_bench_script(opts.job_name, job_dir, 
                                                 opts.work_dir,
-                                                opts.num_nodes, 
-                                                opts.num_tasks_per_node,
+                                                mpi_sizes,
                                                 opts.point_path,
                                                 opts.region_names,
                                                 opts.dnnd_exe, opts.nng_k,
