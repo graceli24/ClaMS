@@ -170,6 +170,19 @@ MPI_Datatype mpi_distance_type() {
   }
 }
 
+// Get new owner rank if input data MPI ranks is different from ranks when
+// running this program
+template <typename point_t>
+const std::pair<int, int> get_new_owner(const point_t &point,
+                                        const int      original_comm_size,
+                                        const int      new_comm_size) {
+  const int original_owner =
+      cls::dist_pm_knng_t::get_owner(point, original_comm_size);
+  const int new_owner   = original_owner % new_comm_size;
+  const int local_index = original_owner / new_comm_size;
+  return {new_owner, local_index};
+}
+
 // Get connected components
 void get_connected_components(
     ygm::container::disjoint_set<cls::id_t> &disjoint_set,
@@ -230,6 +243,10 @@ void get_connected_components(
       ++idx;
     }
   }
+  // Throw in the LCC as the last component
+  component_rep_to_idx.emplace_hint(hint, lcc_rep, idx);
+  djset_reps.push_back(lcc_rep);
+  component_sizes.push_back(component_size_map.at(lcc_rep));
   component_size_map.clear();  // no longer needed
 
   // Put the point ids in each component into vectors, the vector in the ith
@@ -304,35 +321,38 @@ void sample_largest_connected_component(
 
 // Get the points in the (possibly sampled) LCC from pstore
 std::vector<std::pair<cls::id_t, point_t>> get_lcc_point_data(
-    ygm::comm &comm, pstore_t &_pstore,
-    std::vector<cls::id_t> &local_lcc_members) {
+    ygm::comm &comm, std::vector<pstore_t *> &_pstores,
+    std::vector<cls::id_t> &local_lcc_members, int original_comm_size) {
   static std::vector<std::pair<cls::id_t, point_t>> lcc_points;
   lcc_points.clear();
 
-  static auto &pstore = _pstore;
+  static auto pstores = _pstores;
+
+  int comm_size = comm.size();
 
   for (cls::id_t &point_id : local_lcc_members) {
-    // Go get the point from pstore
+    const auto [new_owner, local_index] =
+        get_new_owner(point_id, original_comm_size, comm_size);
+
+    // Go get the point from right pstore
     comm.async(
-        dist_pm_knng_t::get_owner(point_id, comm.size()),
-        [](cls::id_t point_id) {
-          auto point = pstore.find(point_id);
-          if (point == pstore.end()) {
+        new_owner,
+        [](const int local_index, cls::id_t point_id) {
+          auto point = pstores[local_index]->find(point_id);
+          if (point == pstores[local_index]->end()) {
             std::cerr << "Cannot find point for ID: " << point_id << std::endl;
             std::abort();
           }
 
-          point_t point_data(point->second.size());
-          std::copy(point->second.begin(), point->second.end(),
-                    point_data.begin());
-          lcc_points.push_back({point_id, point_data});
-
-          // Note, any of the below variants yields bad_alloc:
-          // point_t point_data = point->second;
-          // point_t point_data(point->second);
-          // lcc_points.push_back({point_id, point->second})
+          // A copy of the PM vector retains its Metall allocator, which
+          // cannot allocate when the datastore is open read only.
+          cls::point_t heap_point(point->second.begin(), point->second.end());
+          // point_t point_data(point->second.size());
+          // std::copy(point->second.begin(), point->second.end(),
+          //           point_data.begin());
+          lcc_points.push_back({point_id, heap_point});
         },
-        point_id);
+        local_index, point_id);
   }
   comm.barrier();
 
@@ -343,10 +363,11 @@ std::vector<std::pair<cls::id_t, point_t>> get_lcc_point_data(
 // Do this instead of using the disjoint set reps so that it's actually
 // random and go get the actual point data from pstore
 std::vector<std::pair<cls::id_t, point_t>> get_small_component_random_reps(
-    ygm::comm &comm, pstore_t &_pstore,
+    ygm::comm &comm, std::vector<pstore_t *> &_pstores,
     std::vector<std::vector<cls::id_t>> &local_component_members,
-    std::vector<uint64_t>               &component_sizes) {
-  static auto &pstore = _pstore;
+    std::vector<uint64_t> &component_sizes, int original_comm_size) {
+  static auto pstores   = _pstores;
+  int         comm_size = comm.size();
 
   static std::vector<std::pair<cls::id_t, point_t>> reps;
   reps.clear();
@@ -390,25 +411,31 @@ std::vector<std::pair<cls::id_t, point_t>> get_small_component_random_reps(
 
       // Go get the point from pstore
       cls::id_t point_id = local_component_members[i].at(local_idx);
+      const auto [new_owner, local_index] =
+          get_new_owner(point_id, original_comm_size, comm_size);
       comm.async(
-          dist_pm_knng_t::get_owner(point_id, comm.size()),
-          [](cls::id_t point_id, cls::id_t component_id) {
-            auto point = pstore.find(point_id);
-            if (point == pstore.end()) {
+          new_owner,
+          [](const int local_index, cls::id_t point_id,
+             cls::id_t component_id) {
+            auto point = pstores[local_index]->find(point_id);
+            if (point == pstores[local_index]->end()) {
               std::cerr << "Cannot find point for ID: " << point_id
                         << std::endl;
               std::abort();
             }
 
             // Set the rep on this rank
-            point_t point_data(point->second.size());
-            std::copy(point->second.begin(), point->second.end(),
-                      point_data.begin());
+            // point_t point_data(point->second.size());
+            // std::copy(point->second.begin(), point->second.end(),
+            //           point_data.begin());
+            // std::pair<cls::id_t, point_t> rep =
+            //     std::make_pair(point_id, point_data);
+            point_t heap_point(point->second.begin(), point->second.end());
             std::pair<cls::id_t, point_t> rep =
-                std::make_pair(point_id, point_data);
+                std::make_pair(point_id, heap_point);
             reps[component_id] = rep;
           },
-          point_id, i);
+          local_index, point_id, i);
     }
   }
   comm.barrier();
@@ -438,7 +465,7 @@ void bridge_edges_lcc_to_small(
     const distance_function_t &distance_function, cls::id_t lcc_component_id) {
   ygm::comm &comm = bridge_edge_map.comm();
 
-  for (cls::id_t i = 0; i < reps.size() - 1; i++) {
+  for (cls::id_t i = 0; i < reps.size(); i++) {
     // Find the best bridge edge between each small component rep
     // and the (sampled) LCC
     cls::distance_t min_dist = std::numeric_limits<cls::distance_t>::max();
@@ -494,9 +521,6 @@ void bridge_edges_small_to_small(
   MPI_Allreduce(MPI_IN_PLACE, dist_to_lcc_vector.data(), num_small_components,
                 mpi_distance_type(), MPI_MAX, comm.get_mpi_comm());
 
-  comm.cout0() << "Created local copies of LCC bridge edge weights."
-               << std::endl;  // debug
-
   // Loop over every ordered pair of small components and check the rep
   // bridge edge - only store these best bridge edges if they have
   // distance
@@ -531,7 +555,9 @@ void bridge_edges_small_to_small(
 }
 
 int main(int argc, char **argv) {
-  ygm::comm comm(&argc, &argv);
+  ygm::comm        comm(&argc, &argv);
+  static const int comm_size = comm.size();
+  static const int comm_rank = comm.rank();
 
   option_t   opt;
   const bool opt_parse_ret = parse_option(argc, argv, opt);
@@ -548,17 +574,50 @@ int main(int argc, char **argv) {
   ygm::utility::timer root_timer;
   ygm::utility::timer step_timer;
 
-  // Read the input kNNG data
+  // Read the input kNNG and pointstore data
 
   step_timer.reset();
-  dist_pm_knng_t pm_knng(comm.get_mpi_comm());
-  // cls::dist_pm_knng_t pm_knng(comm.get_mpi_comm());
-  pm_knng.open_read_only(opt.pm_knng_datastore_path);
 
-  static auto     &knng   = pm_knng.get_knng();
-  static pstore_t &pstore = pm_knng.get_point_store();
+  const auto local_paths = cls::dist_pm_knng_t::get_local_datastore_paths(
+      opt.pm_knng_datastore_path, comm.get_mpi_comm());
+  const int original_comm_size = static_cast<int>(local_paths.size());
 
-  comm.cout0() << "Opened datastore" << std::endl;
+  std::vector<metall::manager> local_managers;
+  for (std::size_t r = 0; r < local_paths.size(); ++r) {
+    if (r % comm_size == comm_rank) {
+      if (!metall::manager::consistent(local_paths[r])) {
+        comm.cerr() << "Inconsistent local managers at rank " << comm_rank
+                    << std::endl;
+        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+      }
+      local_managers.emplace_back(metall::open_read_only, local_paths[r]);
+      if (!local_managers.back().check_sanity()) {
+        comm.cerr() << "Failed to open local manager at rank " << comm_rank
+                    << std::endl;
+        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+      }
+    }
+  }
+
+  static std::vector<pstore_t *> pstores;
+  for (auto &local_manager : local_managers) {
+    auto *pstore = cls::dist_pm_knng_t::find_point_store(local_manager);
+    if (!pstore) {
+      comm.cerr() << "Failed to find point store" << std::endl;
+      MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+    }
+    pstores.push_back(pstore);
+  }
+
+  comm.cout0() << "Opened PM datastores" << std::endl;
+
+  // dist_pm_knng_t pm_knng(comm.get_mpi_comm());
+  // // cls::dist_pm_knng_t pm_knng(comm.get_mpi_comm());
+  // pm_knng.open_read_only(opt.pm_knng_datastore_path);
+
+  // static auto     &knng   = pm_knng.get_knng();
+  // static pstore_t &pstore = pm_knng.get_point_store();
+  // comm.cout0() << "Opened datastore" << std::endl;
 
   // Get connected components
   cls::id_t num_components = 0;  // Number of CCs
@@ -571,14 +630,22 @@ int main(int argc, char **argv) {
     ygm::utility::timer cc_timer;
 
     ygm::container::disjoint_set<cls::id_t> disjoint_set(comm);
-    for (const auto &[source, neighbors] : knng) {
-      for (const auto &neighbor : neighbors) {
-        disjoint_set.async_union(source, neighbor.id);
+    for (auto &local_manager : local_managers) {
+      auto *knng = cls::dist_pm_knng_t::find_knng(local_manager);
+      if (!knng) {
+        comm.cerr() << "Failed to find kNNG" << std::endl;
+        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+      }
+
+      for (const auto &[source, neighbors] : *knng) {
+        for (const auto &neighbor : neighbors) {
+          disjoint_set.async_union(source, neighbor.id);
+        }
       }
     }
     comm.barrier();
     comm.cout0() << "  Time to read points and add to disjoint set (s): "
-                 << cc_timer.elapsed() << std::endl;  // debug
+                 << cc_timer.elapsed() << std::endl;
 
     // Get connected components
     get_connected_components(disjoint_set, component_sizes,
@@ -652,8 +719,8 @@ int main(int argc, char **argv) {
 
     // Get the points in the (possibly sampled) LCC from pstore
     step_timer.reset();
-    std::vector<std::pair<cls::id_t, point_t>> lcc_points =
-        get_lcc_point_data(comm, pstore, local_lcc_members);
+    std::vector<std::pair<cls::id_t, point_t>> lcc_points = get_lcc_point_data(
+        comm, pstores, local_lcc_members, original_comm_size);
     comm.cout0() << "Got the LCC points from pointstore. Time (s): "
                  << step_timer.elapsed() << std::endl;  // debug
 
@@ -662,8 +729,8 @@ int main(int argc, char **argv) {
     // random and go get the actual point data from pstore
     step_timer.reset();
     std::vector<std::pair<cls::id_t, point_t>> reps =
-        get_small_component_random_reps(comm, pstore, local_component_members,
-                                        component_sizes);
+        get_small_component_random_reps(comm, pstores, local_component_members,
+                                        component_sizes, original_comm_size);
     comm.cout0() << "Got random rep for each component. Time (s): "
                  << step_timer.elapsed() << std::endl;  // debug
 
