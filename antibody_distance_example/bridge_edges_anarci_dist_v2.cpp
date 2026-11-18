@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <iterator>
+#include <type_traits>
 #include <vector>
 
 #include <boost/type_index.hpp>
@@ -47,9 +48,11 @@ struct hash<pair<T1, T2>> {
 namespace cls = clams;
 using edge_t  = std::tuple<cls::id_t, cls::id_t, cls::distance_t>;
 
+// using fe_t           = amino_acid_t;
 // using point_t        = saltatlas::pm_feature_vector<amino_acid_t>;
 // using dist_pm_knng_t = cls::dist_pm_knng<cls::id_t, point_t,
 // cls::distance_t>;
+using fe_t           = cls::fe_t;
 using point_t        = cls::point_t;
 using dist_pm_knng_t = cls::dist_pm_knng_t;
 using pstore_t =
@@ -144,6 +147,9 @@ bool parse_option(int argc, char *argv[], option_t &opt) {
   return true;
 }
 
+template <typename T, typename... Ts>
+inline constexpr bool is_one_of_v = (std::is_same_v<T, Ts> || ...);
+
 // Translates id_t to MPI type
 MPI_Datatype mpi_id_type() {
   if constexpr (std::is_same_v<cls::id_t, uint32_t>) {
@@ -151,8 +157,7 @@ MPI_Datatype mpi_id_type() {
   } else if constexpr (std::is_same_v<cls::id_t, uint64_t>) {
     return MPI_UINT64_T;
   } else {
-    static_assert(std::is_same_v<cls::id_t, uint32_t> ||
-                      std::is_same_v<cls::id_t, uint64_t>,
+    static_assert(is_one_of_v<cls::id_t, uint32_t, uint64_t>,
                   "id_t must be uint32_t or uint64_t");
   }
 }
@@ -164,9 +169,42 @@ MPI_Datatype mpi_distance_type() {
   } else if constexpr (std::is_same_v<cls::distance_t, double>) {
     return MPI_DOUBLE;
   } else {
-    static_assert(std::is_same_v<cls::distance_t, float> ||
-                      std::is_same_v<cls::distance_t, double>,
+    static_assert(is_one_of_v<cls::distance_t, float, double>,
                   "distance_t must be float or double");
+  }
+}
+
+// Translates point feature fe_t to MPI type
+MPI_Datatype mpi_fe_type() {
+  if constexpr (std::is_same_v<fe_t, float>) {
+    return MPI_FLOAT;
+  } else if constexpr (std::is_same_v<fe_t, double>) {
+    return MPI_DOUBLE;
+  } else if constexpr (std::is_same_v<fe_t, bool>) {
+    return MPI_C_BOOL;
+  } else if constexpr (std::is_same_v<fe_t, char>) {
+    return MPI_CHAR;
+  } else if constexpr (std::is_same_v<fe_t, uint8_t>) {
+    return MPI_UINT8_T;
+  } else if constexpr (std::is_same_v<fe_t, int8_t>) {
+    return MPI_INT8_T;
+  } else if constexpr (std::is_same_v<fe_t, uint16_t>) {
+    return MPI_UINT16_T;
+  } else if constexpr (std::is_same_v<fe_t, int16_t>) {
+    return MPI_INT16_T;
+  } else if constexpr (std::is_same_v<fe_t, uint32_t>) {
+    return MPI_UINT32_T;
+  } else if constexpr (std::is_same_v<fe_t, int32_t>) {
+    return MPI_INT32_T;
+  } else if constexpr (std::is_same_v<fe_t, uint64_t>) {
+    return MPI_UINT64_T;
+  } else if constexpr (std::is_same_v<fe_t, int64_t>) {
+    return MPI_INT64_T;
+  } else {
+    static_assert(
+        is_one_of_v<fe_t, float, double, bool, char, uint8_t, int8_t, uint16_t,
+                    int16_t, uint32_t, int32_t, uint64_t, int64_t>,
+        "fe_t is not one of the valid types considered");
   }
 }
 
@@ -350,13 +388,214 @@ std::vector<std::pair<cls::id_t, point_t>> get_lcc_point_data(
           // point_t point_data(point->second.size());
           // std::copy(point->second.begin(), point->second.end(),
           //           point_data.begin());
-          lcc_points.push_back({point_id, heap_point});
+          lcc_points.push_back({point_id, std::move(heap_point)});
         },
         local_index, point_id);
   }
   comm.barrier();
 
   return lcc_points;
+}
+
+// Rebalance the LCC points so there are approximately the same
+// number of members on each rank
+void rebalance_lcc_points(
+    ygm::comm                                  &comm,
+    std::vector<std::pair<cls::id_t, point_t>> &local_lcc_points) {
+  auto mpi_comm  = comm.get_mpi_comm();
+  int  comm_size = comm.size();
+  int  comm_rank = comm.rank();
+
+  uint64_t local_size  = local_lcc_points.size();
+  uint64_t global_size = ygm::sum(local_size, comm);
+
+  // Get the target sizes for each rank and the surplus or deficit of point ids
+  // on each rank
+  uint64_t small_block_size = global_size / comm_size;
+  int      extra_points     = global_size % comm_size;
+  uint64_t target_size = small_block_size + (comm_rank < extra_points ? 1 : 0);
+  uint64_t surplus = local_size > target_size ? local_size - target_size : 0;
+  uint64_t deficit = target_size > local_size ? target_size - local_size : 0;
+
+  // Gather surplus and deficit values on all ranks
+  std::vector<uint64_t> all_surplus(comm_size);
+  std::vector<uint64_t> all_deficit(comm_size);
+  MPI_Allgather(&surplus, 1, MPI_UINT64_T, all_surplus.data(), 1, MPI_UINT64_T,
+                mpi_comm);
+  MPI_Allgather(&deficit, 1, MPI_UINT64_T, all_deficit.data(), 1, MPI_UINT64_T,
+                mpi_comm);
+
+  // Get prefix sums of surplus and deficit
+  std::vector<uint64_t> surplus_prefix(comm_size);
+  std::vector<uint64_t> deficit_prefix(comm_size);
+  uint64_t              total_surplus = 0;
+  uint64_t              total_deficit = 0;
+  for (int r = 0; r < comm_size; ++r) {
+    surplus_prefix[r] = total_surplus;
+    deficit_prefix[r] = total_deficit;
+    total_surplus += all_surplus[r];
+    total_deficit += all_deficit[r];
+  }
+
+  // Get counts of sending and receiving entries between ranks
+
+  // send_amount[d] tells this rank how many entries to send to rank d.
+  // This rank's surplus occupies one interval in the global surplus
+  // stream. Each destination rank's deficit also occupies an interval.
+  // The intersection of those intervals is the transfer amount.
+  std::vector<uint64_t> send_amount(comm_size, 0);
+
+  const uint64_t my_surplus_begin = surplus_prefix[comm_rank];
+  const uint64_t my_surplus_end   = my_surplus_begin + surplus;
+
+  for (int dest = 0; dest < comm_size; ++dest) {
+    const uint64_t dest_deficit_begin = deficit_prefix[dest];
+    const uint64_t dest_deficit_end   = dest_deficit_begin + all_deficit[dest];
+
+    const uint64_t intersection_begin =
+        std::max(my_surplus_begin, dest_deficit_begin);
+    const uint64_t intersection_end =
+        std::min(my_surplus_end, dest_deficit_end);
+
+    if (intersection_end > intersection_begin) {
+      send_amount[dest] = intersection_end - intersection_begin;
+    }
+  }
+
+  // recv_amount[s] tells this rank how many entries to receive from rank s
+  std::vector<uint64_t> recv_amount(comm_size, 0);
+
+  const uint64_t my_deficit_begin = deficit_prefix[comm_rank];
+  const uint64_t my_deficit_end   = my_deficit_begin + deficit;
+
+  for (int src = 0; src < comm_size; ++src) {
+    const uint64_t src_surplus_begin = surplus_prefix[src];
+    const uint64_t src_surplus_end   = src_surplus_begin + all_surplus[src];
+
+    const uint64_t intersection_begin =
+        std::max(src_surplus_begin, my_deficit_begin);
+    const uint64_t intersection_end = std::min(src_surplus_end, my_deficit_end);
+
+    if (intersection_end > intersection_begin) {
+      recv_amount[src] = intersection_end - intersection_begin;
+    }
+  }
+
+  // Send and receive the point ids and point data separately
+  int point_dimension = 0;
+  if (local_lcc_points.size() > 0) {
+    point_dimension = local_lcc_points.at(0).second.size();
+  }
+  MPI_Allreduce(MPI_IN_PLACE, &point_dimension, 1, MPI_INT, MPI_MAX, mpi_comm);
+
+  std::vector<int> send_id_counts(comm_size, 0);
+  std::vector<int> recv_id_counts(comm_size, 0);
+  std::vector<int> send_id_displs(comm_size, 0);
+  std::vector<int> recv_id_displs(comm_size, 0);
+
+  std::vector<int> send_point_counts(comm_size, 0);
+  std::vector<int> recv_point_counts(comm_size, 0);
+  std::vector<int> send_point_displs(comm_size, 0);
+  std::vector<int> recv_point_displs(comm_size, 0);
+
+  for (int r = 0; r < comm_size; ++r) {
+    const std::uint64_t send_ids    = send_amount[r];
+    const std::uint64_t recv_ids    = recv_amount[r];
+    const std::uint64_t send_points = send_ids * point_dimension;
+    const std::uint64_t recv_points = recv_ids * point_dimension;
+
+    if (send_ids > std::numeric_limits<int>::max() ||
+        recv_ids > std::numeric_limits<int>::max() ||
+        send_points > std::numeric_limits<int>::max() ||
+        recv_points > std::numeric_limits<int>::max()) {
+      throw std::overflow_error("MPI count when rebalancing exceeds INT_MAX");
+    }
+
+    send_id_counts[r]    = static_cast<int>(send_ids);
+    recv_id_counts[r]    = static_cast<int>(recv_ids);
+    send_point_counts[r] = static_cast<int>(send_points);
+    recv_point_counts[r] = static_cast<int>(recv_points);
+  }
+
+  for (int r = 1; r < comm_size; ++r) {
+    send_id_displs[r]    = send_id_displs[r - 1] + send_id_counts[r - 1];
+    recv_id_displs[r]    = recv_id_displs[r - 1] + recv_id_counts[r - 1];
+    send_point_displs[r] = send_point_displs[r - 1] + send_point_counts[r - 1];
+    recv_point_displs[r] = recv_point_displs[r - 1] + recv_point_counts[r - 1];
+  }
+
+  // keep the first "local_size - surplus" entries locally. Any surplus entries
+  // will be taken from the start of the local vector
+  const uint64_t keep_size = local_size - surplus;
+
+  // Pack surplus entries into destination-rank order
+  std::vector<cls::id_t> send_ids;
+  send_ids.reserve(surplus);
+  std::vector<fe_t> send_points;
+  send_points.reserve(surplus * point_dimension);
+
+  uint64_t id_offset    = 0;
+  uint64_t point_offset = 0;
+  for (int dest = 0; dest < comm_size; ++dest) {
+    const uint64_t count = send_amount[dest];
+
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto &entry = local_lcc_points[keep_size + id_offset + i];
+
+      send_ids.push_back(entry.first);
+      send_points.insert(send_points.end(), entry.second.begin(),
+                         entry.second.end());
+    }
+    id_offset += count;
+  }
+
+  // Allocate space for all incoming entries.
+  const int total_received_ids = recv_id_displs.back() + recv_id_counts.back();
+  const int total_received_points =
+      recv_point_displs.back() + recv_point_counts.back();
+
+  std::vector<cls::id_t> received_ids(total_received_ids);
+  std::vector<fe_t>      received_points(total_received_points);
+
+  // Exchange the surplus entries
+  MPI_Alltoallv(send_ids.empty() ? nullptr : send_ids.data(),
+                send_id_counts.data(), send_id_displs.data(), mpi_id_type(),
+                received_ids.empty() ? nullptr : received_ids.data(),
+                recv_id_counts.data(), recv_id_displs.data(), mpi_id_type(),
+                mpi_comm);
+
+  MPI_Alltoallv(send_points.empty() ? nullptr : send_points.data(),
+                send_point_counts.data(), send_point_displs.data(),
+                mpi_fe_type(),
+                received_points.empty() ? nullptr : received_points.data(),
+                recv_point_counts.data(), recv_point_displs.data(),
+                mpi_fe_type(), mpi_comm);
+
+  // Create rebalanced lcc members vector
+
+  local_lcc_points.resize(keep_size);
+
+  std::size_t point_offset_received = 0;
+  for (int src = 0; src < comm_size; ++src) {
+    const uint64_t count = recv_amount[src];
+
+    for (uint64_t i = 0; i < count; ++i) {
+      std::pair<cls::id_t, point_t> point;
+      point.first =
+          received_ids[static_cast<std::size_t>(recv_id_displs[src]) + i];
+
+      point.second.resize(point_dimension);
+      for (int d = 0; d < point_dimension; ++d) {
+        point.second[d] =
+            received_points[point_offset_received + i * point_dimension + d];
+      }
+
+      local_lcc_points.push_back(std::move(point));
+    }
+
+    point_offset_received += count * point_dimension;
+  }
+  comm.barrier();
 }
 
 // Randomly choose a single rep from each component that's not the LCC
@@ -399,7 +638,9 @@ std::vector<std::pair<cls::id_t, point_t>> get_small_component_random_reps(
 
   // Generate the random representative for each connected component
   std::default_random_engine random(seed);
-
+  static std::vector<bool>   rep_on_my_rank;
+  rep_on_my_rank.clear();
+  rep_on_my_rank.resize(local_component_members.size());
   for (cls::id_t i = 0; i < local_component_members.size(); i++) {
     cls::id_t chosen_idx = std::uniform_int_distribution<ssize_t>{
         0, static_cast<long>(component_sizes[i] - 1)}(random);
@@ -432,8 +673,9 @@ std::vector<std::pair<cls::id_t, point_t>> get_small_component_random_reps(
             //     std::make_pair(point_id, point_data);
             point_t heap_point(point->second.begin(), point->second.end());
             std::pair<cls::id_t, point_t> rep =
-                std::make_pair(point_id, heap_point);
-            reps[component_id] = rep;
+                std::make_pair(point_id, std::move(heap_point));
+            reps[component_id]           = rep;
+            rep_on_my_rank[component_id] = true;
           },
           local_index, point_id, i);
     }
@@ -441,9 +683,8 @@ std::vector<std::pair<cls::id_t, point_t>> get_small_component_random_reps(
   comm.barrier();
 
   // Broadcast the rep points to all ranks
-  std::pair<cls::id_t, point_t> default_value;
   for (cls::id_t i = 0; i < local_component_members.size(); i++) {
-    if (reps[i] != default_value) {
+    if (rep_on_my_rank[i]) {
       comm.async_bcast(
           [](auto rep, cls::id_t component_id) { reps[component_id] = rep; },
           reps[i], i);
@@ -526,28 +767,30 @@ void bridge_edges_small_to_small(
   // distance
   // <= the better of the two small component bridge edges to the LCC
   for (cls::id_t i = 0; i < num_small_components; i++) {
-    for (cls::id_t j = 0; j < num_small_components; j++) {
-      if (i == j) {
-        continue;
-      }
+    if (i % comm.size() == comm.rank()) {
+      for (cls::id_t j = 0; j < num_small_components; j++) {
+        if (i == j) {
+          continue;
+        }
 
-      cls::id_t point_id_i = reps[i].first;
-      point_t   point_i    = reps[i].second;
-      cls::id_t point_id_j = reps[j].first;
-      point_t   point_j    = reps[j].second;
+        cls::id_t point_id_i = reps[i].first;
+        point_t   point_i    = reps[i].second;
+        cls::id_t point_id_j = reps[j].first;
+        point_t   point_j    = reps[j].second;
 
-      cls::distance_t rep_dist = distance_function(point_i, point_j);
+        cls::distance_t rep_dist = distance_function(point_i, point_j);
 
-      // See if the local best bridge edge is better than the global one
-      // stored for this component pair - Only consider this bridge edge
-      // if has distance smaller than at least one of the LCC bridge
-      // edges for this component pair
-      if ((rep_dist <= dist_to_lcc_vector[i]) |
-          (rep_dist <= dist_to_lcc_vector[j])) {
-        std::pair<cls::id_t, cls::id_t> component_pair{std::min(i, j),
-                                                       std::max(i, j)};
-        edge_t bridge_edge{point_id_i, point_id_j, rep_dist};
-        bridge_edge_map.async_insert(component_pair, bridge_edge);
+        // See if the local best bridge edge is better than the global one
+        // stored for this component pair - Only consider this bridge edge
+        // if has distance smaller than at least one of the LCC bridge
+        // edges for this component pair
+        if ((rep_dist <= dist_to_lcc_vector[i]) |
+            (rep_dist <= dist_to_lcc_vector[j])) {
+          std::pair<cls::id_t, cls::id_t> component_pair{std::min(i, j),
+                                                         std::max(i, j)};
+          edge_t bridge_edge{point_id_i, point_id_j, rep_dist};
+          bridge_edge_map.async_insert(component_pair, bridge_edge);
+        }
       }
     }
   }
@@ -700,7 +943,7 @@ int main(int argc, char **argv) {
     // Sample from the LCC if needed
     if ((0 <= opt.lcc_sample_fraction) & (opt.lcc_sample_fraction < 1.0) &
         (lcc_size > comm.size())) {
-      ygm::utility::timer sample_timer;
+      step_timer.reset();
       comm.cout0() << "Sampling from the LCC. Sample fraction: "
                    << opt.lcc_sample_fraction << std::endl;
 
@@ -713,15 +956,27 @@ int main(int argc, char **argv) {
 
       sample_largest_connected_component(comm, local_lcc_members, num_samples);
 
-      comm.cout0() << "Time to sample LCC (s): " << sample_timer.elapsed()
+      comm.cout0() << "Time to sample LCC (s): " << step_timer.elapsed()
                    << std::endl;
     }
+
+    // // Create a YGM bag to store the (possibly sampled) LCC points. We use a
+    // YGM
+    // // bag instead of a vector since it already has a rebalance function
+    // // implemented
+    // ygm::container::bag<std::pair<cls::id_t, point_t>> lcc_points(comm);
 
     // Get the points in the (possibly sampled) LCC from pstore
     step_timer.reset();
     std::vector<std::pair<cls::id_t, point_t>> lcc_points = get_lcc_point_data(
         comm, pstores, local_lcc_members, original_comm_size);
     comm.cout0() << "Got the LCC points from pointstore. Time (s): "
+                 << step_timer.elapsed() << std::endl;  // debug
+
+    // Rebalance the LCC points
+    step_timer.reset();
+    rebalance_lcc_points(comm, lcc_points);
+    comm.cout0() << "Rebalanced LCC point vectors. Time (s): "
                  << step_timer.elapsed() << std::endl;  // debug
 
     // Randomly choose a single rep from each component that's not the LCC
@@ -752,7 +1007,6 @@ int main(int argc, char **argv) {
     if (!opt.skip_small_component_bridges) {
       step_timer.reset();
       bridge_edges_small_to_small(bridge_edge_map, reps, dist_function);
-
       comm.cout0() << "Done getting bridge edges between all small "
                       "components. Time (s): "
                    << step_timer.elapsed() << std::endl;  // debug
