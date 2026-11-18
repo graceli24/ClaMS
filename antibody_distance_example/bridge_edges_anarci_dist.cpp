@@ -302,7 +302,7 @@ int main(int argc, char **argv) {
             }
             // A copy of the PM vector retains its Metall allocator, which
             // cannot allocate when the datastore is open read only.
-            cls::point_t heap_point(point->second.begin(), point->second.end());
+            point_t heap_point(point->second.begin(), point->second.end());
             s_bag_map->at(rep)->local_insert({p, std::move(heap_point)});
           },
           local_index, p, rep);
@@ -470,7 +470,9 @@ int main(int argc, char **argv) {
     // YGM map of (component id i, component id j) -> best bridge edge (point
     // id, point id, distance)
     ygm::container::map<std::pair<cls::id_t, cls::id_t>, edge_t>
-        bridge_edge_map(comm);
+        bridge_edge_map(
+            comm,
+            std::make_tuple(0, 0, std::numeric_limits<cls::distance_t>::max()));
     {
       ygm::utility::timer step_timer;
 
@@ -601,14 +603,8 @@ int main(int argc, char **argv) {
               component_pair,
               [](const std::pair<cls::id_t, cls::id_t> &pair_name,
                  edge_t &best_bridge_edge, const edge_t &new_bridge_edge) {
-                // Assume that there are no 0-distance bridge edges. If this is
-                // the first time we visit the bridge edge map, the best
-                // distance will  0 and we can store our new edge as the best so
-                // far
-                if (std::get<2>(best_bridge_edge) == 0) {
-                  best_bridge_edge = new_bridge_edge;
-                } else if (std::get<2>(new_bridge_edge) <
-                           std::get<2>(best_bridge_edge)) {
+                if (std::get<2>(new_bridge_edge) <
+                    std::get<2>(best_bridge_edge)) {
                   best_bridge_edge = new_bridge_edge;
                 }
               },
@@ -634,11 +630,6 @@ int main(int argc, char **argv) {
         comm.barrier();
         MPI_Allreduce(MPI_IN_PLACE, dist_to_lcc_vector.data(), num_components,
                       mpi_distance_type(), MPI_MAX, comm.get_mpi_comm());
-
-        // comm.cout0()
-        //     << "Created local copies of LCC bridge edge weights. Time (s): "
-        //     << step_timer.elapsed() << std::endl;
-        // step_timer.reset();  // debug
 
         // Loop over every ordered pair of small components and check the rep
         // bridge edge - only store these best bridge edges if they have
@@ -681,43 +672,94 @@ int main(int argc, char **argv) {
       }
     }
 
+    // Write outputs
     if (!opt.bridge_edge_output_file.empty()) {
+      step_timer.reset();
+      const size_t num_edges = bridge_edge_map.size();
+
       // Extract bridge edges on this rank
-      std::vector<edge_t> local_bridge_edges;
-      local_bridge_edges.reserve(bridge_edge_map.local_size());
+      std::vector<edge_t> local_edges;
+      local_edges.reserve(bridge_edge_map.local_size());
       for (const auto &[component_pair, bridge_edge] : bridge_edge_map) {
-        local_bridge_edges.push_back(bridge_edge);
+        local_edges.push_back(bridge_edge);
       }
       comm.barrier();
 
       std::ofstream ofs;
-      if (comm.rank() == 0) {
+      if (comm.rank0()) {
         ofs.open(opt.bridge_edge_output_file);
         if (!ofs.is_open()) {
           std::cerr << "Failed to open bridge edge output file: "
                     << opt.bridge_edge_output_file << std::endl;
           MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
         }
-      }
-      for (auto &edge : local_bridge_edges) {
-        comm.async(
-            0,
-            [&](const cls::id_t a, const cls::id_t b, const cls::distance_t d) {
-              ofs << a << " " << b << " " << d << "\n";
-            },
-            std::get<0>(edge), std::get<1>(edge), std::get<2>(edge));
+
+        // Write own edges
+        for (const auto &e : local_edges) {
+          ofs << std::get<0>(e) << "\t" << std::get<1>(e) << "\t"
+              << std::get<2>(e) << "\n";
+        }
+
+        // Write edges for all other ranks
+        for (int i = 1; i < comm.size(); ++i) {
+          std::vector<edge_t> remote_edges =
+              comm.mpi_recv<std::vector<edge_t>>(i, 0, comm.get_mpi_comm());
+          for (auto &e : remote_edges) {
+            ofs << std::get<0>(e) << "\t" << std::get<1>(e) << "\t"
+                << std::get<2>(e) << "\n";
+          }
+        }
+
+      } else {
+        comm.mpi_send(local_edges, 0, 0, comm.get_mpi_comm());
       }
       comm.barrier();
       ofs.close();
-      if (comm.rank() == 0 && !ofs) {
-        std::cerr << "Failed to write to bridge edge output file: "
-                  << opt.bridge_edge_output_file << std::endl;
-        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
-      }
+
+      comm.cout0() << "Wrote bridge edges to : " << opt.bridge_edge_output_file
+                   << std::endl;
+      comm.cout0() << "Time to write output (s): " << step_timer.elapsed()
+                   << std::endl;
     }
-    comm.cout0() << "Wrote bridge edges to " << opt.bridge_edge_output_file
-                 << std::endl;
-    comm.cf_barrier();
+
+    // if (!opt.bridge_edge_output_file.empty()) {
+    //   // Extract bridge edges on this rank
+    //   std::vector<edge_t> local_bridge_edges;
+    //   local_bridge_edges.reserve(bridge_edge_map.local_size());
+    //   for (const auto &[component_pair, bridge_edge] : bridge_edge_map) {
+    //     local_bridge_edges.push_back(bridge_edge);
+    //   }
+    //   comm.barrier();
+
+    //   std::ofstream ofs;
+    //   if (comm.rank() == 0) {
+    //     ofs.open(opt.bridge_edge_output_file);
+    //     if (!ofs.is_open()) {
+    //       std::cerr << "Failed to open bridge edge output file: "
+    //                 << opt.bridge_edge_output_file << std::endl;
+    //       MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+    //     }
+    //   }
+    //   for (auto &edge : local_bridge_edges) {
+    //     comm.async(
+    //         0,
+    //         [&](const cls::id_t a, const cls::id_t b, const cls::distance_t
+    //         d) {
+    //           ofs << a << " " << b << " " << d << "\n";
+    //         },
+    //         std::get<0>(edge), std::get<1>(edge), std::get<2>(edge));
+    //   }
+    //   comm.barrier();
+    //   ofs.close();
+    //   if (comm.rank() == 0 && !ofs) {
+    //     std::cerr << "Failed to write to bridge edge output file: "
+    //               << opt.bridge_edge_output_file << std::endl;
+    //     MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+    //   }
+    // }
+    // comm.cout0() << "Wrote bridge edges to " << opt.bridge_edge_output_file
+    //              << std::endl;
+    // comm.cf_barrier();
 
     // // Add the bridge edges found to the knng
     // for (auto &[component_pair, bridge_edge] : bridge_edge_map) {
