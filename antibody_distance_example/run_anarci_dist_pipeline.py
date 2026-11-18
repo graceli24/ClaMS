@@ -260,7 +260,7 @@ def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
                                         for stage in active_stages)
         set_up_batch_header(job_script, job_name, job_dir, allocation_nodes,
                             allocation_tasks_per_node)
-        add_cmd(f'cd {shlex.quote(os.getcwd())}', job_script)
+        # add_cmd(f'cd {shlex.quote(os.getcwd())}', job_script)
         job_script.write(f"echo \"Allocated nodes: {allocation_nodes}\"\n")
         job_script.write(f"echo \"Allocated tasks per node: {allocation_tasks_per_node}\"\n")
 
