@@ -291,10 +291,13 @@ def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
 
         # Connect the CCs
         start_stage(job_script, "MFC")
+        if mfc_lcc_sample_rate < 0 or mfc_lcc_sample_rate > 1:
+            mfc_lcc_sample_rate = 1
+        add_parameter_msg("LCC-Sample-Fraction", mfc_lcc_sample_rate, job_script)
         bridge_edge_path = f"{work_dir}/mfc_bridge_edges.txt"
         component_size_path = f"{work_dir}/knng_component_sizes.csv"
         mfc_command = f"{mfc_exe} -d {dnnd_ds_path} -b {bridge_edge_path} -c {component_size_path}"
-        if 0 < mfc_lcc_sample_rate and mfc_lcc_sample_rate < 1:
+        if 0 <= mfc_lcc_sample_rate and mfc_lcc_sample_rate < 1:
             mfc_command = f"{mfc_command} -s {mfc_lcc_sample_rate}"
         add_srun_cmd(*mpi_sizes['mfc'], mfc_command, job_script)
         finish_stage(job_script)
@@ -314,8 +317,6 @@ def gen_anarci_dist_bench_script(job_name, job_dir, work_dir,
             # Run the AMST step
             start_stage(
                 job_script, f"AMST, approx bound = {amst_approx_bound}")
-            add_msg(f"Approx bound = {amst_approx_bound}",
-                    job_script)
             add_parameter_msg("AMST-ApproxBound",
                               amst_approx_bound, job_script)
             amst_ds_path = f"{work_dir}/amst_pm_datastore_a{amst_approx_bound}"
