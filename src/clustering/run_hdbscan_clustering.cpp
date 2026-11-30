@@ -522,6 +522,8 @@ int main(int argc, char* argv[]) {
   parse_option(argc, argv, opt);
   spdlog::info("Minimum cluster size: {}", opt.min_cluster_size);
 
+  spdlog::stopwatch sw_read_input;
+
   weighted_edge_list_t mst_edges;
   if (opt.metall_mst) {
     spdlog::info("Attaching MST in Metall datastore");
@@ -556,6 +558,7 @@ int main(int argc, char* argv[]) {
     max_point_id = std::max(max_point_id, edge.ids[1]);
   }
   spdlog::info("Max point ID: {}", max_point_id);
+  spdlog::info("  Time to read edges (s): ", sw_read_input);
 
   spdlog::info("Start clustering");
   spdlog::stopwatch sw_clustering;
@@ -568,13 +571,13 @@ int main(int argc, char* argv[]) {
                 return a.distance < b.distance;
               });
   }
-  spdlog::info("  Elapsed so far {:.3} sec", sw_clustering);
+  spdlog::info("  Elapsed so far {:.6} sec", sw_clustering);
 
   spdlog::info("  Build the cluster hierarchy");
   // The n-th element corresponds to the n-th edge in the MST.
   std::vector<bridge_edge> bridge_edges;
   build_cluster_hierarchy(mst_edges, bridge_edges);
-  spdlog::info("  Elapsed so far {:.3} sec", sw_clustering);
+  spdlog::info("  Elapsed so far {:.6} sec", sw_clustering);
 
   spdlog::info("  Condense the cluster tree and compute stability scores");
   // Cluster ID is the index in the vector.
@@ -584,13 +587,13 @@ int main(int argc, char* argv[]) {
   condense_cluster_tree(mst_edges, bridge_edges, opt, clusters,
                         point_cluster_id_map);
   spdlog::info("  #of unflatten clusters: {}", clusters.size());
-  spdlog::info("  Elapsed so far {:.3} sec", sw_clustering);
+  spdlog::info("  Elapsed so far {:.6} sec", sw_clustering);
 
   spdlog::info("  Extract clusters");
   extract_clusters(clusters);
 
   spdlog::info("Finished clustering");
-  spdlog::info("Elapsed in total {:.3} sec", sw_clustering);
+  spdlog::info("Elapsed in total {:.6} sec", sw_clustering);
 
   // Count #of final clusters
   std::size_t num_final_clusters = 0;
@@ -613,6 +616,8 @@ int main(int argc, char* argv[]) {
   }
   spdlog::info("#of points assigned to clusters: {}", num_points_in_clusters);
 
+  spdlog::stopwatch sw_write_output;
+
   if (!opt.cluster_ids_out_path.empty()) {
     dump_cluster_ids(max_point_id, point_cluster_id_map, clusters,
                      opt.cluster_ids_out_path, opt.dump_lamba_p, false);
@@ -621,6 +626,7 @@ int main(int argc, char* argv[]) {
   if (!opt.cluster_data_out_path.empty()) {
     dump_cluster_data(clusters, opt.cluster_data_out_path);
   }
+  spdlog::info("  Time to write output (s): {:.6}", sw_write_output);
 
   return EXIT_SUCCESS;
 }
