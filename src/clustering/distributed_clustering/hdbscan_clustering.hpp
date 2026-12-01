@@ -1713,32 +1713,33 @@ std::vector<cluster_name_t> traverse_down_hierarchy_and_select_clusters(
 }
 
 /**
- * @brief Assign consecutive ids to selected clusters and then label points with
- * their cluster id. Points that are not in a selected cluster are labeled as
- * noise.
+ * @brief Assign consecutive ids to selected clusters and then label points
+ * with their cluster id. Points that are not in a selected cluster are
+ * labeled as noise.
  *
  * @details Takes in the local_selected_clusters and labels points in those
- * clusters on this rank. An MPI prefix sum call should be used first to provide
- * a start_cluster_id for each rank to start enumerating clusters so that
- * clusters get consecutive non-overlapping labels in the processing.
+ * clusters on this rank. An MPI prefix sum call should be used first to
+ * provide a start_cluster_id for each rank to start enumerating clusters so
+ * that clusters get consecutive non-overlapping labels in the processing.
  *
  * @param chain_map YGM map of chain name -> (cluster map, chain info).
  * @param leaf_cluster_map YGM map of leaf cluster name -> leaf cluster info.
  * @param root_chain_cluster_map YGM map of root chain cluster edge id -> root
  * chain cluster info.
- * @param root_chain_cluster_edges_map YGM map of root chain cluster edge id ->
- * vector of edges added to this cluster.
- * @param point_to_cluster_id_map An empty YGM map of point id -> cluster label.
- * @param edge_endpoints_array YGM array of edge id -> pair of point ids of its
- * endpoints.
- * @param local_selected_clusters Vector of selected clusters to process on this
- * rank.
+ * @param root_chain_cluster_edges_map YGM map of root chain cluster edge id
+ * -> vector of edges added to this cluster.
+ * @param point_to_cluster_id_map An empty YGM map of point id -> cluster
+ * label.
+ * @param edge_endpoints_array YGM array of edge id -> pair of point ids of
+ * its endpoints.
+ * @param local_selected_clusters Vector of selected clusters to process on
+ * this rank.
  * @param start_cluster_id The first id to enumerate clusters on this rank.
- * @param root_chain_supernode Name of the root chain supernode. We use this to
- * figure out if a selected cluster is in the root chain or not.
+ * @param root_chain_supernode Name of the root chain supernode. We use this
+ * to figure out if a selected cluster is in the root chain or not.
  * @param root_chain_second_child_name Name of the second child of the bottom
- * root chain cluster. We use this if traversing down from a selected root chain
- * cluster and assigning all points below its cluster id.
+ * root chain cluster. We use this if traversing down from a selected root
+ * chain cluster and assigning all points below its cluster id.
  */
 void assign_points_cluster_ids(
     ygm::container::map<supernode_t,
@@ -1838,8 +1839,8 @@ void assign_points_cluster_ids(
         ygm::ygm_ptr<ygm::container::map<id_t, cluster_id_t>>
             point_to_cluster_id_map_ptr) {
       // For all clusters in the chain below or equal to the provided starting
-      // cluster edge id. If the whole chain should be labeled, provide starting
-      // cluster edge id equal to std::numeric_limits<id_t>::max()
+      // cluster edge id. If the whole chain should be labeled, provide
+      // starting cluster edge id equal to std::numeric_limits<id_t>::max()
       for (auto it = chain.first.begin(); it != chain.first.end(); ++it) {
         if (it->first > starting_cluster_edge_id) {
           break;
