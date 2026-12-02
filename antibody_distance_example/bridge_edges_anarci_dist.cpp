@@ -828,11 +828,11 @@ int main(int argc, char **argv) {
   std::vector<metall::manager> local_managers;
   for (std::size_t r = 0; r < local_paths.size(); ++r) {
     if (r % comm_size == comm_rank) {
-      // if (!metall::manager::consistent(local_paths[r])) {
-      //   comm.cerr() << "Inconsistent local managers at rank " << comm_rank
-      //               << std::endl;
-      //   MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
-      // }
+      if (!metall::manager::consistent(local_paths[r])) {
+        comm.cerr() << "Inconsistent local managers at rank " << comm_rank
+                    << std::endl;
+        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+      }
       local_managers.emplace_back(metall::open_read_only, local_paths[r]);
       if (!local_managers.back().check_sanity()) {
         comm.cerr() << "Failed to open local manager at rank " << comm_rank
@@ -866,23 +866,26 @@ int main(int argc, char **argv) {
   cls::id_t num_components = 0;  // Number of CCs
   std::vector<uint64_t>
       component_sizes;  // Total size of each CC (on all ranks)
-  std::vector<std::vector<cls::id_t>> local_component_members;  // Local CC size
+  std::vector<std::vector<cls::id_t>>
+                         local_component_members;  // Local CC members
   std::vector<cls::id_t> local_lcc_members;  // Local point ids for each CC
   uint64_t               lcc_size = 0;       // Largest connected component size
   {
     ygm::utility::timer cc_timer;
 
     ygm::container::disjoint_set<cls::id_t> disjoint_set(comm);
-    for (auto &local_manager : local_managers) {
-      auto *knng = cls::dist_pm_knng_t::find_knng(local_manager);
-      if (!knng) {
-        comm.cerr() << "Failed to find kNNG" << std::endl;
-        MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
-      }
+    if (local_managers.size() > 0) {
+      for (auto &local_manager : local_managers) {
+        auto *knng = cls::dist_pm_knng_t::find_knng(local_manager);
+        if (!knng) {
+          comm.cerr() << "Failed to find kNNG" << std::endl;
+          MPI_Abort(comm.get_mpi_comm(), EXIT_FAILURE);
+        }
 
-      for (const auto &[source, neighbors] : *knng) {
-        for (const auto &neighbor : neighbors) {
-          disjoint_set.async_union(source, neighbor.id);
+        for (const auto &[source, neighbors] : *knng) {
+          for (const auto &neighbor : neighbors) {
+            disjoint_set.async_union(source, neighbor.id);
+          }
         }
       }
     }
