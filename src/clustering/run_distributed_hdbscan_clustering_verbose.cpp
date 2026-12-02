@@ -257,6 +257,8 @@ traverse_down_to_get_heights_below_root_chain(
   static uint32_t local_num_edges;
   local_num_edges = 0;
 
+  comm.barrier();
+
   // Walk down the cluster hierarchy and calculate height of each branch
   struct get_height_functor {
     void operator()(
@@ -400,13 +402,14 @@ traverse_down_to_get_heights_below_root_chain(
                  << std::endl;
 
     auto visit_root_chain_bottom_lambda =
-        [&leaf_cluster_map_ptr, &chain_map_ptr](
+        [leaf_cluster_map_ptr, chain_map_ptr](
             const id_t                    &cluster_edge_id,
             const root_chain_cluster_info &cluster_info,
             uint32_t                       _current_cluster_hierarchy_height,
             uint32_t                       _current_dendrogram_height) {
           std::cout << "Visiting root chain cluster " << cluster_edge_id
-                    << " with child " << cluster_info.child << std::endl;
+                    << " with child " << cluster_info.child
+                    << std::endl;  // debug
 
           uint32_t current_cluster_hierarchy_height =
               _current_cluster_hierarchy_height;
@@ -428,10 +431,10 @@ traverse_down_to_get_heights_below_root_chain(
             chain_map_ptr->async_visit(
                 cluster_info.child, get_height_functor(), leaf_cluster_map_ptr,
                 current_cluster_hierarchy_height, current_dendrogram_height);
-          }
 
-          std::cout << "Visiting child " << cluster_info.child.second
-                    << std::endl;
+            std::cout << "Visiting child " << cluster_info.child
+                      << std::endl;  // debug
+          }
         };
 
     root_chain_cluster_map.async_visit(
@@ -1437,7 +1440,7 @@ int main(int argc, char *argv[]) {
     // Each root chain cluster now has 2 valid children - the bottom root
     // chain cluster has two valid chain-cluster children, and all other
     // root-chain clusters have one root chain cluster and one other-chain
-    // cluster Also include the very top root chain cluster as valid
+    // cluster. Also include the very top root chain cluster as valid.
     num_valid_clusters += 2 * num_root_chain_clusters + 1;
 
     if (world.rank() == 0) {
@@ -1685,6 +1688,22 @@ int main(int argc, char *argv[]) {
       world.cout0() << "Getting dendrogram and cluster hierarchy heights"
                     << std::endl;
 
+      // // DEBUG
+      // //  Print all chains from final round
+      // static uint32_t num_final_round_chains;
+      // num_final_round_chains = 0;
+      // chain_map.for_all(
+      //     [](const supernode_t &chain_name, const auto &chain_info) {
+      //       if (chain_name.second == final_round) {
+      //         // std::cout << chain_name << std::endl;
+      //         ++num_final_round_chains;
+      //       }
+      //     });
+      // world.barrier();
+      // world.cout0() << "Number of final round chains: "
+      //               << ygm::sum(num_final_round_chains, world) << std::endl;
+      // world.barrier();
+
       std::tuple<uint32_t, uint32_t, uint32_t, uint32_t> heights_and_sizes =
           traverse_down_to_get_heights_below_root_chain(
               root_chain_cluster_map, chain_map, leaf_cluster_map,
@@ -1870,7 +1889,8 @@ int main(int argc, char *argv[]) {
     // Get the height of the valid cluster hierarchy
     {
       step_timer.reset();
-      world.cout0() << "Getting height of the valid cluster hierarchy"
+      world.cout0() << std::endl
+                    << "Getting height of the valid cluster hierarchy"
                     << std::endl;
 
       // Get the name of the top root chain cluster
@@ -1905,7 +1925,8 @@ int main(int argc, char *argv[]) {
                     << std::endl;
 
       world.cout0() << "Time to find valid cluster hierarchy height (s): "
-                    << step_timer.elapsed() << std::endl;
+                    << step_timer.elapsed() << std::endl
+                    << std::endl;
     }
   }
 
