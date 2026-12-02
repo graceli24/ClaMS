@@ -1724,7 +1724,7 @@ int main(int argc, char *argv[]) {
           std::get<0>(heights_and_sizes) + num_root_chain_edges;
       world.cout0() << "Dendrogram height: " << dendrogram_height << std::endl;
       world.cout0() << "Dendrogram edges: " << num_edges << std::endl;
-      world.cout0() << "Dendrogram imbalance below root chain: "
+      world.cout0() << "Dendrogram imbalance: "
                     << static_cast<double>(dendrogram_height) /
                            std::log2(num_edges)
                     << std::endl
