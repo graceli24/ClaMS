@@ -4,14 +4,12 @@
 #include <getopt.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -27,12 +25,19 @@
 #include <utility>
 #include <vector>
 
+#include <saltatlas/dnnd/distance.hpp>
+
 namespace {
 
 using point_id_t   = std::size_t;
 using cluster_id_t = long long;
 using graph_t      = std::unordered_map<point_id_t, std::vector<point_id_t>>;
-using points_t     = std::vector<std::vector<double>>;
+using fe_t         = double;  // Feature element type
+using point_t      = std::vector<fe_t>;
+using points_t     = std::vector<point_t>;
+using dist_t       = double;  // Distance type
+using distance_function_t =
+    saltatlas::distance::distance_function_type<point_t, dist_t>;
 
 struct options_t {
   std::filesystem::path points_path;
@@ -42,7 +47,7 @@ struct options_t {
   std::string           distance_function;
   std::string           algorithm = "bfs";
   std::filesystem::path output_path;
-  double                epsilon         = 0.001;
+  dist_t                epsilon = std::numeric_limits<dist_t>::epsilon() * 100;
   bool                  points_have_ids = false;
   bool                  verbose         = false;
 };
@@ -50,7 +55,7 @@ struct options_t {
 struct match_t {
   point_id_t  point_id;
   std::size_t hops;
-  double      distance;
+  dist_t      distance;
 };
 
 struct result_t {
@@ -257,10 +262,10 @@ double parse_double(const std::string &value, const std::string &context) {
 }
 
 points_t read_points(const options_t &options) {
-  std::map<point_id_t, std::vector<double>> points_by_id;
-  std::size_t                               dimensions = 0;
-  point_id_t                                next_id    = 0;
-  const auto files = input_files(options.points_path);
+  std::map<point_id_t, point_t> points_by_id;
+  std::size_t                   dimensions = 0;
+  point_id_t                    next_id    = 0;
+  const auto                    files      = input_files(options.points_path);
   if (!options.points_have_ids && files.size() > 1) {
     throw std::runtime_error("Multiple point files require point IDs");
   }
@@ -290,7 +295,7 @@ points_t read_points(const options_t &options) {
         throw std::runtime_error(context + ": duplicate point ID " +
                                  std::to_string(point_id));
       }
-      std::vector<double> features;
+      point_t features;
       features.reserve(words.size() - first_feature);
       for (std::size_t index = first_feature; index < words.size(); ++index) {
         features.push_back(parse_double(words[index], context));
@@ -308,7 +313,7 @@ points_t read_points(const options_t &options) {
   if (maximum_id == std::numeric_limits<point_id_t>::max()) {
     throw std::runtime_error("Point ID range is too large");
   }
-  points_t points(maximum_id + 1, std::vector<double>(dimensions, 0.0));
+  points_t points(maximum_id + 1, point_t(dimensions, 0.0));
   for (auto &[point_id, features] : points_by_id) {
     points[point_id] = std::move(features);
   }
@@ -374,11 +379,7 @@ graph_t read_graph(const options_t &options) {
       ++line_number;
       if (is_data_line(line)) lines.emplace_back(line_number, line);
     }
-    if (layout == 'B' && lines.size() % 2 != 0) {
-      throw std::runtime_error(file.string() +
-                               ": expected an even number of kNNG lines");
-    }
-    if (layout == 'M' && lines.size() % 2 != 0) {
+    if (lines.size() % 2 != 0) {
       throw std::runtime_error(file.string() +
                                ": expected an even number of kNNG lines");
     }
@@ -411,7 +412,7 @@ graph_t read_graph(const options_t &options) {
           std::to_string(lines[distance_line_index].first);
       const auto distance_words =
           split_words(lines[distance_line_index].second);
-      std::vector<double> distances;
+      std::vector<dist_t> distances;
       distances.reserve(distance_words.size());
       for (const auto &word : distance_words) {
         const auto distance = parse_double(word, distance_context);
@@ -435,46 +436,6 @@ graph_t read_graph(const options_t &options) {
   }
   if (graph.empty()) throw std::runtime_error("No kNNG rows were loaded");
   return graph;
-}
-
-double distance(const std::vector<double> &first,
-                const std::vector<double> &second,
-                const std::string         &function) {
-  if (first.size() != second.size() || first.empty()) {
-    throw std::runtime_error(
-        "Feature vectors must have matching non-empty dimensions");
-  }
-  double value = 0.0;
-  if (function == "l1") {
-    for (std::size_t index = 0; index < first.size(); ++index) {
-      value += std::abs(first[index] - second[index]);
-    }
-  } else if (function == "l2") {
-    for (std::size_t index = 0; index < first.size(); ++index) {
-      const double difference = first[index] - second[index];
-      value += difference * difference;
-    }
-    value = std::sqrt(value);
-  } else {
-    double dot         = 0.0;
-    double norm_first  = 0.0;
-    double norm_second = 0.0;
-    for (std::size_t index = 0; index < first.size(); ++index) {
-      dot += first[index] * second[index];
-      norm_first += first[index] * first[index];
-      norm_second += second[index] * second[index];
-    }
-    if (norm_first == 0.0 || norm_second == 0.0) {
-      throw std::runtime_error("Cosine distance is undefined for zero vectors");
-    }
-    const double similarity =
-        std::clamp(dot / std::sqrt(norm_first * norm_second), -1.0, 1.0);
-    value = 1.0 - similarity;
-  }
-  if (!std::isfinite(value) || value < 0.0) {
-    throw std::runtime_error("Distance function returned an invalid value");
-  }
-  return value;
 }
 
 const std::vector<point_id_t> &neighbors_of(const graph_t &graph,
@@ -534,8 +495,8 @@ std::pair<std::optional<match_t>, std::optional<match_t>> find_bfs(
 std::pair<std::optional<match_t>, std::optional<match_t>> find_dijkstra(
     point_id_t source_id, cluster_id_t source_cluster, const labels_t &labels,
     const graph_t &graph, const points_t &points,
-    const std::string &distance_function) {
-  using frontier_item_t = std::tuple<double, std::size_t, point_id_t>;
+    const distance_function_t &distance_function) {
+  using frontier_item_t = std::tuple<dist_t, std::size_t, point_id_t>;
   std::priority_queue<frontier_item_t, std::vector<frontier_item_t>,
                       std::greater<frontier_item_t>>
       frontier;
@@ -552,7 +513,10 @@ std::pair<std::optional<match_t>, std::optional<match_t>> find_dijkstra(
       if (!visited.insert(neighbor_id).second) continue;
       validate_point_id(neighbor_id, points);
       const auto neighbor_distance =
-          distance(points[source_id], points[neighbor_id], distance_function);
+          distance_function(points[source_id], points[neighbor_id]);
+      if (!std::isfinite(neighbor_distance) || neighbor_distance < 0.0) {
+        throw std::runtime_error("Distance function returned an invalid value");
+      }
       const auto label = labels.find(neighbor_id);
       if (label != labels.end() && label->second >= 0) {
         auto &match =
@@ -568,13 +532,16 @@ std::pair<std::optional<match_t>, std::optional<match_t>> find_dijkstra(
 }
 
 void make_undirected(graph_t &graph) {
+  std::vector<std::pair<point_id_t, point_id_t>> reverse_edges;
   for (const auto &[point_id, neighbors] : graph) {
     for (const auto neighbor_id : neighbors) {
-      graph[neighbor_id].push_back(point_id);
+      reverse_edges.emplace_back(neighbor_id, point_id);
     }
   }
+  for (const auto &[neighbor_id, point_id] : reverse_edges) {
+    graph[neighbor_id].push_back(point_id);
+  }
 
-  // Remove duplicate neighbors
   for (auto &[point_id, neighbors] : graph) {
     std::sort(neighbors.begin(), neighbors.end());
     neighbors.erase(std::unique(neighbors.begin(), neighbors.end()),
@@ -582,11 +549,20 @@ void make_undirected(graph_t &graph) {
   }
 }
 
+// Find the nearest in-cluster and out-of-cluster points for each point in the
+// graph.
+// Two algorithms are supported: "bfs" for breadth-first search and "dijkstra"
+// for Dijkstra's algorithm.
 std::vector<result_t> find_nearest_in_and_out_cluster_points(
     const graph_t &graph, const std::optional<points_t> &points,
     const labels_t &all_labels, const options_t &options) {
   if (options.algorithm == "dijkstra" && !points) {
     throw std::invalid_argument("Dijkstra requires feature vectors");
+  }
+  distance_function_t distance_function;
+  if (options.algorithm == "dijkstra") {
+    distance_function = saltatlas::distance::distance_function<point_t, dist_t>(
+        options.distance_function);
   }
   std::vector<std::pair<point_id_t, cluster_id_t>> ordered_labels;
   ordered_labels.reserve(all_labels.size());
@@ -609,7 +585,7 @@ std::vector<result_t> find_nearest_in_and_out_cluster_points(
       } else {
         validate_point_id(source_id, *points);
         matches = find_dijkstra(source_id, source_cluster, all_labels, graph,
-                                *points, options.distance_function);
+                                *points, distance_function);
       }
       results[static_cast<std::size_t>(index)] = {source_id, source_cluster,
                                                   std::move(matches.first),
@@ -661,11 +637,15 @@ void write_per_point_score(const std::filesystem::path &output_path,
 }
 
 struct cluster_score_t {
-  size_t valid_points{0};
-  double score{0.0};
-  size_t invalid_points{0};
+  std::size_t valid_points{0};
+  double      score{0.0};
+  std::size_t invalid_points{0};
 };
 
+// Compute cluster scores based on per-point results.
+// Specifically, it calculates the average ratio of the distance to the closest
+// in-cluster point over the distance to the closest out-of-cluster point for
+// each cluster, considering only valid points.
 std::unordered_map<cluster_id_t, cluster_score_t> compute_cluster_score(
     const std::vector<result_t> &results) {
   std::unordered_map<cluster_id_t, cluster_score_t> cluster_scores;
@@ -693,7 +673,7 @@ std::unordered_map<cluster_id_t, cluster_score_t> compute_cluster_score(
 void print_cluster_scores(
     std::ostream                                            &output,
     const std::unordered_map<cluster_id_t, cluster_score_t> &cluster_scores,
-    const size_t max_n = std::numeric_limits<size_t>::max()) {
+    const std::size_t max_n = std::numeric_limits<std::size_t>::max()) {
   std::vector<cluster_id_t> cluster_ids;
   cluster_ids.reserve(cluster_scores.size());
   for (const auto &entry : cluster_scores) {
@@ -702,13 +682,12 @@ void print_cluster_scores(
   std::sort(cluster_ids.begin(), cluster_ids.end());
 
   output << "ClusterID\tValidPoints\tInvalidPoints\tScore\n";
-  size_t count = 0;
+  std::size_t count = 0;
   for (const auto cluster_id : cluster_ids) {
     if (count >= max_n) break;
     const auto &score = cluster_scores.at(cluster_id);
     output << cluster_id << '\t' << score.valid_points << '\t'
-           << score.invalid_points << '\t' << score.score << std::endl;
-    ;
+           << score.invalid_points << '\t' << score.score << '\n';
     ++count;
   }
 }
