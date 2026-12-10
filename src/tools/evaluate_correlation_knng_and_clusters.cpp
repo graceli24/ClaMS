@@ -14,8 +14,9 @@
 //   point_id neighbor_id_1 neighbor_id_2 ...
 //   0        distance_1    distance_2    ...
 // The leading distance is a placeholder for the point itself; neighbor order
-// determines which neighbor is counted at each k. With -N, the kNNG has only
-// the ID line for each point, with no distance line.
+// determines which neighbor is counted at each k.
+// With -N, the kNNG has only the ID line for each point, with no distance line.
+//
 // Each clusters file contains one "point_id cluster_id" pair per line. A line
 // beginning with '#' is a comment, and cluster ID -1 denotes a noise point.
 
