@@ -37,9 +37,6 @@
 #include "../common.hpp"
 #include "../details/shm_graph.hpp"
 
-// todo:
-// add 'max_k' option (-k): the maximum number of neighbors to consider for
-// correlation analysis.
 void print_usage(std::ostream &out, const char *program) {
   out << "Usage: " << program << " -g KNNG -c CLUSTERS [-k MAX_K] [-N]\n"
       << "Evaluate how often a point and its nearest neighbors share a "
@@ -138,8 +135,12 @@ int main(int argc, char *argv[]) {
 
   std::cout << "\nRead cluster IDs" << std::endl;
   clams::pm_point_to_cluster_id_map_t cluster_id_table;
-  clams::read_cluster_ids(clams::find_files(input_clusters_path),
-                          cluster_id_table);
+  {
+    const auto files = clams::find_files(input_clusters_path);
+    const auto n_threads =
+        std::min<size_t>(files.size(), std::thread::hardware_concurrency());
+    clams::read_cluster_ids(files, cluster_id_table, n_threads);
+  }
   std::cout << "#of points with clusters: " << cluster_id_table.size()
             << std::endl;
   const auto &cluster_ids = cluster_id_table;

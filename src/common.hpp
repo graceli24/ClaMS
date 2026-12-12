@@ -7,8 +7,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <sstream>
+#include <thread>
 
 // MEMO: some OMP related macros are duplicated in saltatlas and metall
 // Use saltatlas's one if CLAMS_USE_SALTATLAS is defined
@@ -189,16 +191,36 @@ inline void read_knng_edges(
 /// ignored. The output maps each point ID to its cluster ID; if an ID occurs
 /// more than once, the last assignment wins.
 void read_cluster_ids(const std::vector<std::filesystem::path> &input_paths,
-                      pm_point_to_cluster_id_map_t &point_cluster_map) {
+                      pm_point_to_cluster_id_map_t &point_cluster_map,
+                      const int                     n_threads_requested = 1) {
   using id_t         = clams::id_t;
   using cluster_id_t = clams::cluster_id_t;
 
-  for (const auto &input_path : input_paths) {
+  constexpr size_t batch_size = 1024 * 1024;
+  std::mutex       mtx;
+
+  const auto inserter = [&](std::vector<std::pair<id_t, cluster_id_t>> &buf) {
+    std::lock_guard<std::mutex> lock(mtx);
+    for (const auto &[point_id, cluster_id] : buf) {
+      if (point_cluster_map.find(point_id) != point_cluster_map.end()) {
+        std::cerr << "Error: point ID " << point_id
+                  << " is assigned to multiple clusters." << std::endl;
+        std::abort();
+      }
+      point_cluster_map[point_id] = cluster_id;
+    }
+    buf.clear();
+  };
+
+  const auto batch_kernel = [&](const std::filesystem::path &input_path) {
     std::ifstream ifs(input_path);
     if (!ifs) {
       std::cerr << "Failed to open " << input_path << std::endl;
       std::abort();
     }
+
+    std::vector<std::pair<id_t, cluster_id_t>> buf;
+    buf.reserve(batch_size);
 
     std::string line;
     while (std::getline(ifs, line)) {
@@ -212,12 +234,35 @@ void read_cluster_ids(const std::vector<std::filesystem::path> &input_paths,
         std::cerr << "Error parsing line: " << line << std::endl;
         std::abort();
       }
-      if (point_cluster_map.find(point_id) != point_cluster_map.end()) {
-        std::cerr << "Error: point ID " << point_id
-                  << " is assigned to multiple clusters." << std::endl;
-        std::abort();
+      buf.emplace_back(point_id, cluster_id);
+
+      if (buf.size() >= batch_size) {
+        inserter(buf);
       }
-      point_cluster_map[point_id] = cluster_id;
+    }
+    if (!buf.empty()) {
+      inserter(buf);
+    }
+  };
+
+  {
+    const int n_threads =
+        std::min<int>(n_threads_requested, std::thread::hardware_concurrency());
+
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n_threads; ++i) {
+      const size_t per_thread =
+          (input_paths.size() + n_threads - 1) / n_threads;
+      const size_t start = i * per_thread;
+      const size_t end   = std::min(start + per_thread, input_paths.size());
+      threads.emplace_back([input_paths, start, end, &batch_kernel]() {
+        for (size_t j = start; j < end; ++j) {
+          batch_kernel(input_paths[j]);
+        }
+      });
+    }
+    for (auto &t : threads) {
+      t.join();
     }
   }
 }
