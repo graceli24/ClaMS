@@ -7,3 +7,6 @@ setup_saltatlas_target(connect_ccs_random_dist)
 
 add_basic_executable(connect_mfc connect_mfc.cpp)
 setup_saltatlas_target(connect_mfc)
+
+add_basic_executable(connect_bridge_edges connect_bridge_edges.cpp)
+setup_saltatlas_target(connect_bridge_edges)
