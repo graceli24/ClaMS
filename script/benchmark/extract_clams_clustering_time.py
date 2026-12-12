@@ -14,8 +14,8 @@ import sys
 
 # Metadata fields to extract from the log files
 COMMON_METADATA = (
-    ("Compute nodes:", "nodes"),
-    ("Tasks per node:", "tasks"),
+    ("Allocated nodes:", "nodes"),
+    ("Allocated tasks per node:", "tasks"),
 )
 
 # Stage names and parameter names to extract from the logs
